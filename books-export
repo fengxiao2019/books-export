@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""
+Apple Books 标注导出工具
+
+用法:
+  # 导出全部标注为 CSV（Anki 可导入格式）
+  books-export --format csv > ~/Desktop/books_annotations.csv
+
+  # 只导出某日期之后的（增量）
+  books-export --since 2026-06-01 --format csv
+
+  # 导出 Markdown（按书分组，方便阅读）
+  books-export --format md
+
+  # 导出 JSON（给其他工具消费）
+  books-export --format json
+
+  # 导出 Anki CSV（双字段：正面=单词/句子，背面=释义/笔记+书摘出处）
+  books-export --format anki
+"""
+
+import sqlite3
+import sys
+import os
+import argparse
+import csv
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# Core Data epoch: 2001-01-01 00:00:00 UTC
+CORE_DATA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
+
+# 数据库路径
+HOME = Path.home()
+ANNOTATION_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/AEAnnotation/AEAnnotation_v10312011_1727_local.sqlite"
+LIBRARY_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary-1-091020131601.sqlite"
+
+
+def core_data_to_datetime(timestamp):
+    """Core Data 时间戳 → Python datetime"""
+    if timestamp is None:
+        return None
+    return CORE_DATA_EPOCH + timedelta(seconds=timestamp)
+
+
+def get_annotations(since=None):
+    """获取所有非删除标注，关联书名和作者"""
+    conn = sqlite3.connect(str(ANNOTATION_DB))
+    conn.execute(f"ATTACH DATABASE '{LIBRARY_DB}' AS lib")
+
+    query = """
+        SELECT
+            a.ZANNOTATIONUUID,
+            a.ZANNOTATIONSELECTEDTEXT,
+            a.ZANNOTATIONNOTE,
+            a.ZANNOTATIONREPRESENTATIVETEXT,
+            a.ZANNOTATIONCREATIONDATE,
+            a.ZANNOTATIONMODIFICATIONDATE,
+            b.ZTITLE,
+            b.ZAUTHOR
+        FROM ZAEANNOTATION a
+        JOIN lib.ZBKLIBRARYASSET b ON a.ZANNOTATIONASSETID = b.ZASSETID
+        WHERE a.ZANNOTATIONDELETED = 0
+    """
+
+    params = ()
+    if since:
+        # since 是用户给的日期（本地时区，如 "2026-06-01"）
+        since_dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        since_cd = (since_dt - CORE_DATA_EPOCH).total_seconds()
+        query += " AND a.ZANNOTATIONCREATIONDATE >= ?"
+        params = (since_cd,)
+
+    query += " ORDER BY a.ZANNOTATIONCREATIONDATE DESC"
+
+    cursor = conn.execute(query, params)
+    rows = cursor.fetchall()
+    conn.close()
+
+    annotations = []
+    for row in rows:
+        uuid, sel_text, note, rep_text, created, modified, title, author = row
+        annotations.append({
+            "uuid": uuid,
+            "selected_text": sel_text,
+            "note": note,
+            "representative_text": rep_text,
+            "created": core_data_to_datetime(created),
+            "modified": core_data_to_datetime(modified),
+            "book_title": title,
+            "book_author": author,
+        })
+    return annotations
+
+
+def export_anki(annotations):
+    """导出 Anki 双字段 CSV：
+    正面: 选中的文本（单词/短句）
+    背面: 笔记（如有）+ 书摘出处
+    """
+    writer = csv.writer(sys.stdout)
+    for a in annotations:
+        front = (a["selected_text"] or a["representative_text"] or "").strip()
+        back_parts = []
+        if a["note"]:
+            back_parts.append(a["note"].strip())
+        back_parts.append(f'—《{a["book_title"]}》 {a["book_author"] or ""}')
+        back = "\n".join(back_parts)
+        writer.writerow([front, back])
+
+
+def export_csv(annotations):
+    """导出完整 CSV（所有字段）"""
+    fieldnames = ["book_title", "book_author", "selected_text", "note",
+                  "representative_text", "created", "uuid"]
+    writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
+    writer.writeheader()
+    for a in annotations:
+        a_copy = {k: a[k] for k in fieldnames}
+        a_copy["created"] = a["created"].isoformat() if a["created"] else ""
+        writer.writerow(a_copy)
+
+
+def export_json(annotations):
+    """导出 JSON"""
+    out = []
+    for a in annotations:
+        a_copy = dict(a)
+        a_copy["created"] = a["created"].isoformat() if a["created"] else ""
+        a_copy["modified"] = a["modified"].isoformat() if a["modified"] else ""
+        out.append(a_copy)
+    json.dump(out, sys.stdout, ensure_ascii=False, indent=2)
+
+
+def export_markdown(annotations):
+    """导出 Markdown，按书分组"""
+    # 按书名分组
+    by_book = {}
+    for a in annotations:
+        title = a["book_title"]
+        if title not in by_book:
+            by_book[title] = {"author": a["book_author"], "notes": []}
+        by_book[title]["notes"].append(a)
+
+    for title, data in by_book.items():
+        print(f"## {title}")
+        if data["author"]:
+            print(f"*{data['author']}*  |  {len(data['notes'])} 条标注")
+        print()
+        for a in data["notes"]:
+            text = (a["selected_text"] or a["representative_text"] or "").strip()
+            if text:
+                print(f"> {text}")
+            if a["note"]:
+                print(f"  📝 {a['note']}")
+            if a["created"]:
+                print(f"  _{a['created'].strftime('%Y-%m-%d %H:%M')}_")
+            print()
+        print("---")
+        print()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Apple Books 标注导出")
+    parser.add_argument("--format", "-f", choices=["csv", "json", "md", "anki"],
+                        default="csv", help="输出格式 (默认: csv)")
+    parser.add_argument("--since", "-s", type=str,
+                        help="只导出此日期之后的标注 (YYYY-MM-DD)")
+    args = parser.parse_args()
+
+    annotations = get_annotations(since=args.since)
+
+    if args.format == "anki":
+        export_anki(annotations)
+    elif args.format == "csv":
+        export_csv(annotations)
+    elif args.format == "json":
+        export_json(annotations)
+    elif args.format == "md":
+        export_markdown(annotations)
+
+
+if __name__ == "__main__":
+    main()
