@@ -1,74 +1,95 @@
 # books-export
 
-Export Apple Books annotations (highlights, notes, looked-up words) to Anki CSV, Markdown, JSON, or full CSV.
-
-Apple Books stores all your highlights and notes in a local SQLite database on macOS, but provides no built-in export. This tool reads that database and gives you your annotations in whatever format you need.
+多源阅读标注导出工具 — 支持 **Apple Books**、**Kindle My Clippings**、**Kindle 生词本** → Anki CSV / Markdown / JSON / CSV。
 
 ## Quick start
 
 ```bash
-# Export all annotations as Anki-ready CSV
-./books-export --format anki > anki_import.csv
+# Apple Books 标注（默认）
+books-export --format anki > anki.csv
 
-# Export only annotations since a date (incremental sync)
-./books-export --format anki --since 2026-06-01 > new.csv
+# Kindle 高亮（USB 连接后自动检测 /Volumes/Kindle）
+books-export --source kindle --format anki > kindle.csv
 
-# Export as Markdown, grouped by book
-./books-export --format md > highlights.md
+# Kindle 生词本
+books-export --source kindle-vocab --format anki > vocab.csv
 
-# Export full data as CSV
-./books-export --format csv > all.csv
+# 增量导出（只导出某日期之后）
+books-export --source books --since 2026-06-01 --format md
 
-# Export as JSON
-./books-export --format json > all.json
+# Markdown 按书分组
+books-export --source kindle --format md > highlights.md
 ```
+
+## Sources
+
+| `--source` | 数据来源 | 设备要求 |
+|---|---|---|
+| `books`（默认） | Apple Books 高亮、笔记 | macOS |
+| `kindle` | Kindle My Clippings.txt 高亮、笔记 | Kindle USB 连接 |
+| `kindle-vocab` | Kindle 生词本（Vocabulary Builder） | Kindle USB 连接 |
 
 ## Formats
 
-| Flag | Output | Use case |
+| `--format` | 输出 | 用途 |
 |---|---|---|
-| `--format anki` | Two-column CSV: `front,back` | Import directly into Anki. Front = highlighted text, Back = book citation |
-| `--format csv` | Full CSV with all fields | Spreadsheet analysis, custom processing |
-| `--format md` | Markdown grouped by book | Readable review, paste into notes |
-| `--format json` | JSON array | Feed into other tools or scripts |
+| `anki` | 双列 CSV：`正面,背面` | 直接导入 Anki |
+| `csv` | 完整字段 CSV | 表格分析 |
+| `md` | Markdown 按书分组 | 可读回顾 |
+| `json` | JSON 数组 | 其他工具消费 |
 
 ## How it works
 
-On macOS, Apple Books stores annotations in:
+### Apple Books (`--source books`)
+
+读取 macOS 本地 SQLite 数据库：
 
 ```
 ~/Library/Containers/com.apple.iBooksX/Data/Documents/
-├── AEAnnotation/AEAnnotation_v10312011_1727_local.sqlite   ← annotations
-└── BKLibrary/BKLibrary-1-091020131601.sqlite                ← book metadata
+├── AEAnnotation/AEAnnotation_*.sqlite   ← 标注
+└── BKLibrary/BKLibrary_*.sqlite         ← 书名/作者
 ```
 
-`books-export` joins these two databases and outputs your data. It never writes to them — read-only, safe.
+### Kindle (`--source kindle` / `--source kindle-vocab`)
+
+读取 Kindle USB 挂载上的文件：
+
+```
+/Volumes/Kindle/
+├── documents/My Clippings.txt           ← 高亮/笔记
+└── system/vocabulary/vocab.db           ← 生词本
+```
+
+Kindle 路径自动检测，也可用 `--kindle-path` 指定。
 
 ## Requirements
 
-- macOS with Apple Books
+- macOS（Apple Books 来源）或任意系统（Kindle 来源）
 - Python 3.7+
-- No external dependencies (stdlib only)
+- 零外部依赖（仅标准库）
 
 ## Install
 
 ```bash
 git clone https://github.com/fengxiao2019/books-export.git
 chmod +x books-export/books-export
-# optional: symlink to PATH
-ln -s $(pwd)/books-export/books-export /usr/local/bin/books-export
+ln -s $(pwd)/books-export/books-export ~/.local/bin/books-export
 ```
 
-## Companion workflow
+## Unified workflow
 
-If you use **Kindle** alongside Apple Books:
-
-| Source | Path |
-|---|---|
-| Kindle | USB → export Vocabulary Builder → CSV → Anki |
-| Books | `books-export --format anki` → CSV → Anki |
-
-Both feed into the same Anki deck for unified review.
+```
+┌──────────────┐     ┌───────────────┐     ┌─────────────────┐
+│  Apple Books  │     │  Kindle       │     │  Kindle          │
+│  标注/划线    │     │  My Clippings │     │  Vocabulary      │
+└──────┬───────┘     └───────┬───────┘     └────────┬────────┘
+       │ --source books      │ --source kindle      │ --source kindle-vocab
+       ▼                     ▼                      ▼
+   ┌─────────────────────────────────────────────────────┐
+   │                  Anki 统一牌组                        │
+   │           (单词 + 句子 + 高亮 + 出处)                 │
+   └─────────────────────────────────────────────────────┘
+```
 
 ## License
 

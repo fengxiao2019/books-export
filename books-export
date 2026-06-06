@@ -1,53 +1,93 @@
 #!/usr/bin/env python3
 """
-Apple Books 标注导出工具
+多源阅读标注导出工具
+支持 Apple Books、Kindle My Clippings、Kindle 生词本
 
 用法:
-  # 导出全部标注为 CSV（Anki 可导入格式）
-  books-export --format csv > ~/Desktop/books_annotations.csv
+  # Apple Books（默认）
+  books-export --format anki > ~/Desktop/anki.csv
 
-  # 只导出某日期之后的（增量）
-  books-export --since 2026-06-01 --format csv
+  # Kindle 高亮（自动检测 /Volumes/Kindle）
+  books-export --source kindle --format anki
 
-  # 导出 Markdown（按书分组，方便阅读）
-  books-export --format md
+  # Kindle 生词本
+  books-export --source kindle-vocab --format anki
 
-  # 导出 JSON（给其他工具消费）
-  books-export --format json
+  # 指定 Kindle 挂载路径
+  books-export --source kindle --kindle-path /Volumes/Kindle
 
-  # 导出 Anki CSV（双字段：正面=单词/句子，背面=释义/笔记+书摘出处）
-  books-export --format anki
+  # 增量导出（按日期过滤）
+  books-export --since 2026-06-01 --format anki
 """
 
 import sqlite3
 import sys
 import os
+import re
 import argparse
 import csv
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Core Data epoch: 2001-01-01 00:00:00 UTC
+# ── 常量 ──────────────────────────────────────────────────
+
 CORE_DATA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
-
-# 数据库路径
 HOME = Path.home()
-ANNOTATION_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/AEAnnotation/AEAnnotation_v10312011_1727_local.sqlite"
-LIBRARY_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary-1-091020131601.sqlite"
 
+BOOKS_ANNOTATION_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/AEAnnotation/AEAnnotation_v10312011_1727_local.sqlite"
+BOOKS_LIBRARY_DB = HOME / "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary-1-091020131601.sqlite"
+
+
+# ── 工具函数 ──────────────────────────────────────────────
 
 def core_data_to_datetime(timestamp):
-    """Core Data 时间戳 → Python datetime"""
     if timestamp is None:
         return None
     return CORE_DATA_EPOCH + timedelta(seconds=timestamp)
 
 
-def get_annotations(since=None):
-    """获取所有非删除标注，关联书名和作者"""
-    conn = sqlite3.connect(str(ANNOTATION_DB))
-    conn.execute(f"ATTACH DATABASE '{LIBRARY_DB}' AS lib")
+def parse_clippings_date(date_str):
+    """解析 My Clippings.txt 中的日期，支持中英文格式
+    例: "Sunday, 18 December 2022 07:33:34"
+    例: "2024年1月15日星期一 08:12:00"
+    """
+    formats = [
+        "%A, %d %B %Y %H:%M:%S",     # English: Sunday, 18 December 2022 07:33:34
+        "%Y年%m月%d日%A %H:%M:%S",     # Chinese: 2024年1月15日星期一 08:12:00
+    ]
+    for fmt in formats:
+        try:
+            return datetime.strptime(date_str, fmt)
+        except ValueError:
+            continue
+    # 回退：尝试切掉星期再解析
+    try:
+        parts = date_str.rsplit(" ", 1)
+        return datetime.strptime(parts[0], "%Y年%m月%d日") if "年" in date_str else None
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def auto_detect_kindle():
+    """自动检测 Kindle 挂载点"""
+    kindle_path = Path("/Volumes/Kindle")
+    if kindle_path.exists():
+        return kindle_path
+    # 也可以检查 /Volumes 下其他类似 Kindle 的挂载
+    for p in Path("/Volumes").iterdir():
+        if p.is_dir() and "kindle" in p.name.lower():
+            return p
+    return None
+
+
+# ── 来源：Apple Books ─────────────────────────────────────
+
+def get_books_annotations(since=None):
+    """从 Apple Books SQLite 获取标注"""
+    conn = sqlite3.connect(str(BOOKS_ANNOTATION_DB))
+    conn.execute(f"ATTACH DATABASE '{BOOKS_LIBRARY_DB}' AS lib")
 
     query = """
         SELECT
@@ -63,19 +103,15 @@ def get_annotations(since=None):
         JOIN lib.ZBKLIBRARYASSET b ON a.ZANNOTATIONASSETID = b.ZASSETID
         WHERE a.ZANNOTATIONDELETED = 0
     """
-
     params = ()
     if since:
-        # since 是用户给的日期（本地时区，如 "2026-06-01"）
         since_dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         since_cd = (since_dt - CORE_DATA_EPOCH).total_seconds()
         query += " AND a.ZANNOTATIONCREATIONDATE >= ?"
         params = (since_cd,)
-
     query += " ORDER BY a.ZANNOTATIONCREATIONDATE DESC"
 
-    cursor = conn.execute(query, params)
-    rows = cursor.fetchall()
+    rows = conn.execute(query, params).fetchall()
     conn.close()
 
     annotations = []
@@ -94,31 +130,173 @@ def get_annotations(since=None):
     return annotations
 
 
-def export_anki(annotations):
-    """导出 Anki 双字段 CSV：
-    正面: 选中的文本（单词/短句）
-    背面: 笔记（如有）+ 书摘出处
+# ── 来源：Kindle My Clippings.txt ─────────────────────────
+
+def parse_clippings(filepath):
+    """解析 My Clippings.txt，返回标注列表"""
+    with open(filepath, "r", encoding="utf-8-sig") as f:
+        content = f.read()
+
+    entries = content.split("==========")
+    annotations = []
+
+    for entry in entries:
+        entry = entry.strip()
+        if not entry:
+            continue
+
+        lines = entry.split("\n")
+        if len(lines) < 2:
+            continue
+
+        # 第一行：书名（可能带作者）
+        title_line = lines[0].strip()
+        title, author = _parse_clippings_title(title_line)
+
+        # 第二行：元数据
+        meta_line = lines[1].strip()
+        meta = _parse_clippings_meta(meta_line)
+
+        # 之后的行：内容（跳过空行）
+        content_lines = [l.strip() for l in lines[2:] if l.strip()]
+        selected_text = "\n".join(content_lines) if content_lines else ""
+
+        annotations.append({
+            "uuid": meta.get("location", ""),
+            "selected_text": selected_text,
+            "note": selected_text if meta.get("type") == "Note" else "",
+            "representative_text": None,
+            "created": meta.get("date"),
+            "modified": meta.get("date"),
+            "book_title": title,
+            "book_author": author,
+            "clipping_type": meta.get("type", "Highlight"),
+            "location": meta.get("location", ""),
+        })
+
+    return annotations
+
+
+def _parse_clippings_title(line):
+    """从标题行提取书名和作者
+    例: "How to Talk So Kids Will Listen and L... (Z-Library) (Faber, Adele, Mazlish, Elaine)"
+    例: "【英文原版】小王子: The Little Prince-振宇英语 ((法) 圣艾克苏佩里)"
     """
+    # 尝试匹配末尾括号中的作者
+    match = re.match(r"^(.*?)\s*\(([^)]+)\)$", line)
+    if match:
+        title = match.group(1).strip()
+        author = match.group(2).strip()
+        return title, author
+    return line, ""
+
+
+def _parse_clippings_meta(line):
+    """解析元数据行
+    例: "- Your Highlight at location 551-554 | Added on Sunday, 18 December 2022 07:33:34"
+    例: "- Your Note at location 1234 | Added on Sunday, 18 December 2022 07:33:34"
+    例: "- Your Bookmark at location 567 | Added on ..."
+    """
+    meta = {}
+
+    # 类型
+    if "Your Highlight" in line:
+        meta["type"] = "Highlight"
+    elif "Your Note" in line:
+        meta["type"] = "Note"
+    elif "Your Bookmark" in line:
+        meta["type"] = "Bookmark"
+
+    # 位置
+    loc_match = re.search(r"location (\d+-\d+|\d+)", line)
+    if loc_match:
+        meta["location"] = loc_match.group(1)
+
+    # 日期
+    date_match = re.search(r"Added on (.+)$", line)
+    if date_match:
+        meta["date"] = parse_clippings_date(date_match.group(1).strip())
+
+    return meta
+
+
+# ── 来源：Kindle 生词本 (vocab.db) ────────────────────────
+
+def get_kindle_vocab(kindle_root, since=None):
+    """从 Kindle vocab.db 获取生词本查词记录"""
+    vocab_db = kindle_root / "system" / "vocabulary" / "vocab.db"
+    if not vocab_db.exists():
+        print(f"错误: 找不到 {vocab_db}", file=sys.stderr)
+        sys.exit(1)
+
+    conn = sqlite3.connect(str(vocab_db))
+    query = """
+        SELECT
+            w.word,
+            w.stem,
+            l.usage,
+            l.timestamp,
+            b.title,
+            b.authors
+        FROM LOOKUPS l
+        JOIN WORDS w ON l.word_key = w.id
+        JOIN BOOK_INFO b ON l.book_key = b.id
+    """
+    params = ()
+    if since:
+        since_dt = datetime.strptime(since, "%Y-%m-%d")
+        since_ts = int(since_dt.timestamp() * 1000)
+        query += " WHERE l.timestamp >= ?"
+        params = (since_ts,)
+    query += " ORDER BY l.timestamp DESC"
+
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+
+    annotations = []
+    for row in rows:
+        word, stem, usage, ts, title, authors = row
+        annotations.append({
+            "uuid": f"{title}-{word}-{ts}",
+            "selected_text": word,
+            "note": "",
+            "representative_text": usage,
+            "created": datetime.fromtimestamp(ts / 1000) if ts else None,
+            "modified": None,
+            "book_title": title,
+            "book_author": authors or "",
+        })
+    return annotations
+
+
+# ── 导出函数 ──────────────────────────────────────────────
+
+def export_anki(annotations):
+    """导出 Anki 双字段 CSV"""
     writer = csv.writer(sys.stdout)
     for a in annotations:
         front = (a["selected_text"] or a["representative_text"] or "").strip()
         back_parts = []
-        if a["note"]:
+        if a.get("note"):
             back_parts.append(a["note"].strip())
-        back_parts.append(f'—《{a["book_title"]}》 {a["book_author"] or ""}')
+        # Kindle 生词本：把上下文加到背面
+        context = a.get("representative_text")
+        if context:
+            back_parts.append(f'"{context.strip()}"')
+        back_parts.append(f'—《{a["book_title"]}》 {a.get("book_author") or ""}')
         back = "\n".join(back_parts)
         writer.writerow([front, back])
 
 
 def export_csv(annotations):
-    """导出完整 CSV（所有字段）"""
+    """导出完整 CSV"""
     fieldnames = ["book_title", "book_author", "selected_text", "note",
                   "representative_text", "created", "uuid"]
     writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
     writer.writeheader()
     for a in annotations:
-        a_copy = {k: a[k] for k in fieldnames}
-        a_copy["created"] = a["created"].isoformat() if a["created"] else ""
+        a_copy = {k: a.get(k) for k in fieldnames}
+        a_copy["created"] = a["created"].isoformat() if a.get("created") else ""
         writer.writerow(a_copy)
 
 
@@ -126,50 +304,95 @@ def export_json(annotations):
     """导出 JSON"""
     out = []
     for a in annotations:
-        a_copy = dict(a)
-        a_copy["created"] = a["created"].isoformat() if a["created"] else ""
-        a_copy["modified"] = a["modified"].isoformat() if a["modified"] else ""
+        a_copy = {}
+        for k, v in a.items():
+            if isinstance(v, datetime):
+                a_copy[k] = v.isoformat()
+            else:
+                a_copy[k] = v
         out.append(a_copy)
     json.dump(out, sys.stdout, ensure_ascii=False, indent=2)
 
 
 def export_markdown(annotations):
     """导出 Markdown，按书分组"""
-    # 按书名分组
     by_book = {}
     for a in annotations:
         title = a["book_title"]
         if title not in by_book:
-            by_book[title] = {"author": a["book_author"], "notes": []}
+            by_book[title] = {"author": a.get("book_author"), "notes": []}
         by_book[title]["notes"].append(a)
 
     for title, data in by_book.items():
         print(f"## {title}")
         if data["author"]:
-            print(f"*{data['author']}*  |  {len(data['notes'])} 条标注")
+            print(f"*{data['author']}*  |  {len(data['notes'])} 条")
         print()
         for a in data["notes"]:
-            text = (a["selected_text"] or a["representative_text"] or "").strip()
+            text = (a["selected_text"] or a.get("representative_text") or "").strip()
             if text:
                 print(f"> {text}")
-            if a["note"]:
+            if a.get("note"):
                 print(f"  📝 {a['note']}")
-            if a["created"]:
+            if a.get("created"):
                 print(f"  _{a['created'].strftime('%Y-%m-%d %H:%M')}_")
             print()
-        print("---")
-        print()
+        print("---\n")
 
+
+# ── 主入口 ────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="Apple Books 标注导出")
+    parser = argparse.ArgumentParser(
+        description="阅读标注导出工具 — 支持 Apple Books、Kindle Clippings、Kindle 生词本",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  books-export --format anki                        # Apple Books → Anki CSV
+  books-export --source kindle --format anki        # Kindle 高亮 → Anki CSV
+  books-export --source kindle-vocab --format anki  # Kindle 生词本 → Anki CSV
+  books-export --source books --since 2026-06-01 --format md  # 增量导出 Markdown
+        """
+    )
+    parser.add_argument("--source", "-S", choices=["books", "kindle", "kindle-vocab"],
+                        default="books", help="数据来源 (默认: books)")
     parser.add_argument("--format", "-f", choices=["csv", "json", "md", "anki"],
                         default="csv", help="输出格式 (默认: csv)")
     parser.add_argument("--since", "-s", type=str,
-                        help="只导出此日期之后的标注 (YYYY-MM-DD)")
+                        help="只导出此日期之后的条目 (YYYY-MM-DD)")
+    parser.add_argument("--kindle-path", "-k", type=str,
+                        help="Kindle 挂载路径 (默认自动检测 /Volumes/Kindle)")
     args = parser.parse_args()
 
-    annotations = get_annotations(since=args.since)
+    # ── 获取数据 ──
+    if args.source == "books":
+        annotations = get_books_annotations(since=args.since)
+
+    elif args.source == "kindle":
+        kindle_root = Path(args.kindle_path) if args.kindle_path else auto_detect_kindle()
+        if not kindle_root:
+            print("错误: 未检测到 Kindle。请用 --kindle-path 指定路径", file=sys.stderr)
+            sys.exit(1)
+        clippings_file = kindle_root / "documents" / "My Clippings.txt"
+        if not clippings_file.exists():
+            print(f"错误: 找不到 {clippings_file}", file=sys.stderr)
+            sys.exit(1)
+        print(f"读取 {clippings_file} ...", file=sys.stderr)
+        annotations = parse_clippings(clippings_file)
+        if args.since:
+            since_dt = datetime.strptime(args.since, "%Y-%m-%d")
+            annotations = [a for a in annotations
+                           if a.get("created") and a["created"] >= since_dt]
+
+    elif args.source == "kindle-vocab":
+        kindle_root = Path(args.kindle_path) if args.kindle_path else auto_detect_kindle()
+        if not kindle_root:
+            print("错误: 未检测到 Kindle。请用 --kindle-path 指定路径", file=sys.stderr)
+            sys.exit(1)
+        annotations = get_kindle_vocab(kindle_root, since=args.since)
+
+    # ── 输出 ──
+    print(f"共 {len(annotations)} 条", file=sys.stderr)
 
     if args.format == "anki":
         export_anki(annotations)
